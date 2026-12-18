@@ -1,0 +1,15 @@
+node_modules/
+dist/
+out/
+src-tauri/target/
+*.log
+.env
+.env.*
+worldender-modman.json
+ender-modman.json
+
+# Local AI workspace notes (keep on disk, do not commit to public repos)
+AGENTS.md
+CLAUDE.md
+GEMINI.md
+HANDOFF.md

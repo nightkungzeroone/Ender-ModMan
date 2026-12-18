@@ -1,0 +1,149 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build Windows portable .exe
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies (locked)
+        run: npm ci
+
+      - name: Typecheck frontend
+        run: npx tsc --noEmit
+
+      - name: Run Rust unit tests (locked)
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+
+      - name: Check verify_apply binary (locked)
+        working-directory: src-tauri
+        run: cargo check --bin verify_apply --locked
+
+      - name: Build portable Ender-ModMan.exe (locked)
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE\.cargo=/cargo --remap-path-prefix=$env:USERPROFILE=/user --remap-path-prefix=$env:GITHUB_WORKSPACE=/app"
+          npx tauri build --no-bundle -- --locked
+
+      - name: Package release artifact & SHA-256
+        id: pkg
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:GITHUB_WORKSPACE 'release-out'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $srcExe = Join-Path $env:GITHUB_WORKSPACE 'src-tauri\target\release\ender-modman.exe'
+          $dstExe = Join-Path $out 'Ender-ModMan.exe'
+          Copy-Item -Force $srcExe $dstExe
+          $size = (Get-Item $dstExe).Length
+          $sizeMb = [math]::Round($size / 1MB, 2)
+          $sha = (Get-FileHash $dstExe -Algorithm SHA256).Hash
+          $shaLower = $sha.ToLowerInvariant()
+          "$shaLower  Ender-ModMan.exe" | Set-Content -Encoding ascii -NoNewline (Join-Path $out 'SHA256SUMS.txt')
+          "`n" | Add-Content -Encoding ascii -NoNewline (Join-Path $out 'SHA256SUMS.txt')
+          "sha256=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size=$size" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_mb=$sizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Output "Built Ender-ModMan.exe: $size bytes ($sizeMb MB)"
+          Write-Output "SHA-256: $sha"
+          $summary = @(
+            '## Ender-ModMan.exe Build Output'
+            "- **Commit:** ``$env:GITHUB_SHA``"
+            "- **Size:** ``$size`` bytes ($sizeMb MB)"
+            "- **SHA-256:** ``$sha``"
+          ) -join "`n"
+          $summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ender-ModMan-windows
+          path: |
+            release-out/Ender-ModMan.exe
+            release-out/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: release-out/Ender-ModMan.exe
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $sha = '${{ steps.pkg.outputs.sha256 }}'
+          $sizeMb = '${{ steps.pkg.outputs.size_mb }}'
+          $bt = [char]96
+          $fence = $bt * 3
+          $notes = @(
+            "## Ender ModMan $tag (Windows 10/11 portable)"
+            ''
+            "Built directly from source by **GitHub Actions** (not compiled on a local machine) using locked ${bt}package-lock.json${bt} and ${bt}src-tauri/Cargo.lock${bt}."
+            ''
+            "- **File:** ${bt}Ender-ModMan.exe${bt} ($sizeMb MB, standalone — no installer required)"
+            "- **Source commit:** ${bt}$env:GITHUB_SHA${bt}"
+            "- **Build log:** $runUrl"
+            "- **SHA-256:** ${bt}$sha${bt}"
+            ''
+            '### Verify build provenance'
+            "${fence}powershell"
+            '# Verify with GitHub CLI (confirms GitHub Actions built this exact file from this repo)'
+            "gh attestation verify Ender-ModMan.exe --owner $env:GITHUB_REPOSITORY_OWNER"
+            ''
+            '# Or compare SHA-256 locally'
+            'Get-FileHash Ender-ModMan.exe -Algorithm SHA256'
+            $fence
+            ''
+            '### Notes'
+            '- Requires Microsoft Edge WebView2 (preinstalled on Windows 11 and updated Windows 10).'
+            '- Unsigned binary — Windows SmartScreen may prompt on first run (click **More info → Run anyway**).'
+            "- Prefer manual install without running an ${bt}.exe${bt}? Download raw ${bt}.honmod${bt} files directly from https://github.com/nightkungzeroone/ender-mods/releases/tag/mods"
+            '- Third-party software — use at your own discretion.'
+          ) -join "`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          $notes | Set-Content -Encoding utf8 $notesFile
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag release-out/Ender-ModMan.exe release-out/SHA256SUMS.txt --clobber
+            gh release edit $tag --title "Ender ModMan $tag" --notes-file $notesFile --latest
+          } else {
+            gh release create $tag release-out/Ender-ModMan.exe release-out/SHA256SUMS.txt `
+              --title "Ender ModMan $tag" `
+              --notes-file $notesFile `
+              --latest
+          }
